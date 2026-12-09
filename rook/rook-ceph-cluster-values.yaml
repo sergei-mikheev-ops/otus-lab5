@@ -1,0 +1,44 @@
+# Values для чарта rook-ceph-cluster (Rook 1.20.10).
+# Дефолты чарта уже дают: mon=3 (allowMultiplePerNode=false), mgr=2, dashboard=enabled,
+# CephBlockPool "ceph-blockpool" (replicated size=3, failureDomain=host)
+# и его StorageClass "ceph-block" (isDefault=true, RBD, ext4).
+# Поэтому переопределяем: toolbox (для ceph-команд в verify), образ Ceph (явная фиксация),
+# секцию storage (узлы + raw-диски под OSD) и отключаем filesystem/objectstore (см. ниже).
+# Слияние values — глубокое (helm), остальные дефолты чарта сохраняются.
+
+operatorNamespace: rook-ceph
+
+# Toolbox-под для выполнения ceph-команд (ceph status / osd tree) на этапе verify.
+toolbox:
+  enabled: true
+
+# Образ Ceph, закрепляем явно (дефолт чарта v1.20.10 — именно он).
+cephImage:
+  repository: quay.io/ceph/ceph
+  tag: v20.2.4
+
+cephClusterSpec:
+  # OSD заводится только на трёх worker'ах. Буквы дисков у ВМ не согласованы:
+  # у k8s-w-1 диск данных — sda, у k8s-w-2 и k8s-w-3 — sdb (второй диск добавлен
+  # in-place и на разных ВМ получил разные буквы). Поэтому выбор диска данных идёт
+  # не по жёсткому имени, а фильтром целых дисков "^sd[a-z]+$": системный диск (на его
+  # разделах есть ФС) и sr0 Rook пропускает сам, поэтому OSD гарантированно заводятся
+  # только на пустых дисках данных — независимо от буквы (sda/sdb).
+  storage:
+    useAllNodes: false
+    useAllDevices: false
+    nodes:
+      - name: k8s-w-1
+        deviceFilter: "^sd[a-z]+$"
+      - name: k8s-w-2
+        deviceFilter: "^sd[a-z]+$"
+      - name: k8s-w-3
+        deviceFilter: "^sd[a-z]+$"
+
+# Задача — блочное хранилище (CephBlockPool + StorageClass ceph-block). Дефолтный
+# чарт дополнительно создаёт CephFileSystems (MDS: 1 CPU/4Gi на под) и CephObjectStores
+# (RGW), которые на worker'ах 4 vCPU/8 GB не размещаются (Insufficient cpu/memory):
+# это даёт HEALTH_ERR (MDS_ALL_DOWN), лишние пулы/PG (PG_NOOPT 265>250) и Pending-поды.
+# Пустые списки отключают их — кластер остаётся блокировочным, как и задумано.
+cephFileSystems: []
+cephObjectStores: []

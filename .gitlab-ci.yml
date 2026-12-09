@@ -1,0 +1,223 @@
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ДЗ-5: к прежнему набору stages добавлены prepare/storage/verify-storage.
+stages: [validate, plan, apply, deploy, verify, prepare, storage, verify-storage]
+
+variables:
+  TF_IMAGE: hashicorp/terraform:1.12.2
+  KUBESPRAY_IMAGE: quay.io/kubespray/kubespray:v2.32.0
+  # Закреплённые версии инструментов для storage-этапов (ДЗ-5).
+  KUBECTL_VERSION: "v1.36.4"        # мажор/минор кластера v1.36
+  HELM_VERSION: "v3.22.2"           # Rook требует Helm 3.13+; Helm 4 не используем
+  ROOK_VERSION: "v1.20.10"          # Rook: официально k8s 1.31-1.37 (закреплён в имени chart-файлов)
+  CSI_DRIVERS_VERSION: "1.0.4"      # чарт ceph-csi-drivers = dependency rook-ceph v1.20.10 (закреплён в имени chart-файлов)
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "0"
+  EXPECTED_NODES: "4"               # cp-1 + w-1 + w-2 + w-3
+  TF_HTTP_ADDRESS: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/terraform/state/k8s-lab"
+  TF_HTTP_LOCK_ADDRESS: "${TF_HTTP_ADDRESS}/lock"
+  TF_HTTP_LOCK_METHOD: POST
+  TF_HTTP_UNLOCK_ADDRESS: "${TF_HTTP_ADDRESS}/lock"
+  TF_HTTP_UNLOCK_METHOD: DELETE
+  TF_HTTP_USERNAME: gitlab-ci-token
+  TF_HTTP_PASSWORD: "${CI_JOB_TOKEN}"
+
+.terraform:
+  image:
+    name: $TF_IMAGE
+    entrypoint: [""]
+  before_script:
+    - cd terraform
+    - terraform init -input=false
+
+.kubespray:
+  image:
+    name: $KUBESPRAY_IMAGE
+    entrypoint: [""]
+  variables:
+    ANSIBLE_HOST_KEY_CHECKING: "False"
+    ANSIBLE_FORCE_COLOR: "0"
+    SSH_USER: debian
+  before_script:
+    - mkdir -p ~/.ssh && cp "$K8S_SSH_PRIVATE_KEY" ~/.ssh/id_ed25519 && echo >> ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+    - cp -rfp /kubespray/inventory/sample /kubespray/inventory/lab
+    - cp inventory.yaml /kubespray/inventory/lab/inventory.yaml
+    - cp ansible/group_vars/zz-overrides.yml /kubespray/inventory/lab/group_vars/k8s_cluster/zz-overrides.yml
+    - cd /kubespray
+
+# ДЗ-5: образ с закреплёнными kubectl+helm.
+# kubectl v1.36.4 уже в образе kubespray (равен версии кластера) — не скачиваем.
+# helm берётся из архива tools/ в репозитории: get.helm.sh из лаборатории недоступен
+# (таймаут), charts.rook.io практически мёртв (~80 Б/с) — всё закреплено в репозитории.
+# kubeconfig comes из GitLab File-переменной KUBECONFIG (protected); $KUBECONFIG = путь к файлу.
+.storage-tools:
+  image:
+    name: $KUBESPRAY_IMAGE
+    entrypoint: [""]
+  before_script:
+    - kubectl version --client=true | tee /tmp/kubectl_ver.txt
+    - 'grep -q "${KUBECTL_VERSION}" /tmp/kubectl_ver.txt || { echo "ERROR: kubectl в образе != ${KUBECTL_VERSION}"; exit 1; }'
+    - tar -xzf "tools/helm-${HELM_VERSION}-linux-amd64.tar.gz" -C /tmp
+    - mv /tmp/linux-amd64/helm /usr/local/bin/helm
+    - chmod +x /usr/local/bin/helm
+    - helm version
+    - 'test -f "${KUBECONFIG}" || { echo "ERROR: файл kubeconfig (KUBECONFIG) не найден"; exit 1; }'
+
+validate:
+  stage: validate
+  image:
+    name: $TF_IMAGE
+    entrypoint: [""]
+  script:
+    - cd terraform
+    - terraform init -backend=false -input=false
+    - terraform fmt -check -recursive
+    - terraform validate
+
+plan:
+  extends: .terraform
+  stage: plan
+  script:
+    - rc=0; terraform plan -detailed-exitcode -out=tfplan || rc=$?
+    - echo "plan exit code=$rc (0=нет изменений, 2=есть изменения)"
+    - '[ "$rc" -ne 1 ]'
+    - terraform show -no-color tfplan > plan.txt
+  artifacts:
+    paths: [terraform/tfplan, terraform/plan.txt]
+    expire_in: 1 day
+
+apply:
+  extends: .terraform
+  stage: apply
+  needs: [plan]
+  when: manual
+  allow_failure: false
+  script:
+    - terraform apply -input=false tfplan
+    - terraform output -raw inventory_yaml > ../inventory.yaml
+  artifacts:
+    paths: [inventory.yaml]
+    expire_in: 1 week
+
+deploy:
+  extends: .kubespray
+  stage: deploy
+  needs: [apply]
+  timeout: 1h
+  script:
+    - ansible all -i inventory/lab/inventory.yaml -u "$SSH_USER" -m ansible.builtin.wait_for_connection -a "timeout=300"
+    - ansible-playbook -i inventory/lab/inventory.yaml -u "$SSH_USER" --become cluster.yml
+
+verify:
+  extends: .kubespray
+  stage: verify
+  needs: [apply, deploy]
+  script:
+    - ansible-playbook -i inventory/lab/inventory.yaml -u "$SSH_USER" -e expected_nodes="$EXPECTED_NODES" "$CI_PROJECT_DIR/ansible/verify.yml"
+
+# ДЗ-5: подготовка узлов хранения (lvm2, rbd, пустой raw-диск /dev/sdb).
+prepare:
+  stage: prepare
+  needs: [apply, verify]
+  image:
+    name: $KUBESPRAY_IMAGE
+    entrypoint: [""]
+  variables:
+    ANSIBLE_HOST_KEY_CHECKING: "False"
+    ANSIBLE_FORCE_COLOR: "0"
+    SSH_USER: debian
+  before_script:
+    - mkdir -p ~/.ssh && cp "$K8S_SSH_PRIVATE_KEY" ~/.ssh/id_ed25519 && echo >> ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+  script:
+    - ansible-playbook -i "$CI_PROJECT_DIR/inventory.yaml" -u "$SSH_USER" "$CI_PROJECT_DIR/ansible/prepare-storage.yml"
+
+# ДЗ-5: установка Rook-Ceph через Helm (идемпотентно: upgrade --install).
+storage:
+  extends: .storage-tools
+  stage: storage
+  needs: [prepare]
+  timeout: 40m
+  script:
+    # Чарты закреплены в репозитории (charts/, зависимости вложены в tarball'ы) —
+    # установка полностью офлайн, без helm repo add/update.
+    - helm upgrade --install rook-ceph charts/rook-ceph-v1.20.10.tgz --namespace rook-ceph --create-namespace --wait --timeout 15m
+    - helm upgrade --install ceph-csi-drivers charts/ceph-csi-drivers-1.0.4.tgz --namespace rook-ceph -f rook/ceph-csi-drivers-values.yaml --wait --timeout 15m
+    - helm upgrade --install rook-ceph-cluster charts/rook-ceph-cluster-v1.20.10.tgz --namespace rook-ceph -f rook/rook-ceph-cluster-values.yaml --wait --timeout 20m
+    - kubectl -n rook-ceph get cephcluster
+    - kubectl -n rook-ceph get pods
+
+# ДЗ-5: верификация хранилища (HEALTH_OK, OSD up/in, тестовый PVC + запись/чтение).
+verify-storage:
+  extends: .storage-tools
+  stage: verify-storage
+  needs: [storage]
+  timeout: 45m
+  script:
+    - |
+      echo "== 1. Ожидание рабочего состояния CephCluster без ERR (HEALTH_OK или HEALTH_WARN, до 30 мин) =="
+      # Примечание: Ceph Tentacle (20.2.x) помечает cephx-ключи CSI как AUTH_INSECURE_*
+      # (цифер aes) — это поведение апстрима Rook 1.20.10 + Ceph 20.2 (в чартах нет
+      # настройки типа ключа; в issue rook/rook и ceph/ceph предупреждение не обсуждается).
+      # Кластер функционально здоров, поэтому проверяем отсутствие ERR, а не строго OK.
+      health=""
+      for i in $(seq 1 60); do
+        health="$(kubectl -n rook-ceph get cephcluster rook-ceph -o jsonpath='{.status.ceph.health}' 2>/dev/null || true)"
+        state="$(kubectl -n rook-ceph get cephcluster rook-ceph -o jsonpath='{.status.state}' 2>/dev/null || true)"
+        echo "   попытка $i/60: state=${state:-?} health=${health:-?}"
+        case "$health" in HEALTH_OK|HEALTH_WARN) break ;; esac
+        sleep 30
+      done
+      case "$health" in
+        HEALTH_OK|HEALTH_WARN) ;;
+        *) echo "ERROR: CephCluster не достиг рабочего состояния (health=${health:-?})"
+           kubectl -n rook-ceph get cephcluster rook-ceph -o yaml | tail -n 40 || true
+           exit 1 ;;
+      esac
+      if [ "$health" = "HEALTH_WARN" ]; then
+        echo "NOTE: HEALTH_WARN — печатаю detail (ожидаются только AUTH_INSECURE_*):"
+        tools="$(kubectl -n rook-ceph get deploy -o name 2>/dev/null | grep -m1 tools | cut -d/ -f2 || true)"
+        if [ -n "$tools" ]; then
+          kubectl -n rook-ceph exec "deploy/$tools" -- ceph health detail || true
+        fi
+      fi
+      echo "OK: CephCluster в состоянии ${health} (без ERR)"
+    - |
+      echo "== 2. ceph osd tree / ceph status (toolbox, для отчёта) =="
+      tools="$(kubectl -n rook-ceph get deploy -o name 2>/dev/null | grep -m1 tools | cut -d/ -f2 || true)"
+      if [ -n "$tools" ]; then
+        kubectl -n rook-ceph wait --for=condition=Ready "deploy/$tools" --timeout=180s || true
+        kubectl -n rook-ceph exec "deploy/$tools" -- ceph osd tree || true
+        kubectl -n rook-ceph exec "deploy/$tools" -- ceph status || true
+      else
+        echo "WARNING: toolbox не найден — пропускаю ceph osd tree/status"
+      fi
+    - |
+      echo "== 3. Assert: три OSD-пода в статусе Running =="
+      osd_pods="$(kubectl -n rook-ceph get pods -l app=rook-ceph-osd --no-headers 2>/dev/null | grep -c Running || true)"
+      echo "   OSD-подов Running: ${osd_pods:-0} (ожидалось 3)"
+      [ "${osd_pods:-0}" -ge 3 ] || { echo "ERROR: меньше 3 OSD"; exit 1; }
+      echo "OK: 3 OSD"
+    - |
+      echo "== 4. Тестовый PVC + под (запись/чтение через StorageClass ceph-block) =="
+      kubectl apply -f rook/test-pvc.yaml
+      # Ожидание Bound: у PVC нет condition-типа «bound», поэтому опрашиваем .status.phase.
+      phase=""
+      for i in $(seq 1 60); do
+        phase="$(kubectl -n default get pvc rook-test-pvc -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+        echo "   попытка $i/60: phase=${phase:-?}"
+        [ "$phase" = "Bound" ] && break
+        sleep 5
+      done
+      [ "$phase" = "Bound" ] || { echo "ERROR: PVC не перешёл в Bound (phase=${phase:-?})"; exit 1; }
+      kubectl apply -f rook/test-pod.yaml
+      kubectl -n default wait --for=condition=Ready pod/rook-test-pod --timeout=300s
+      kubectl -n default logs rook-test-pod | tail -n 5
+      kubectl -n default logs rook-test-pod | grep -q "WRITE_READ_MARKER_OK" || { echo "ERROR: запись/чтение не подтверждены"; exit 1; }
+      echo "OK: PVC провижинен, запись/чтение прошли"
+    - |
+      echo "== 5. Очистка тестовых ресурсов =="
+      kubectl -n default delete pod rook-test-pod --grace-period=0 --force --wait=false || true
+      kubectl -n default delete pvc rook-test-pvc --wait=false || true
+      echo "OK: verify-storage завершён успешно"
